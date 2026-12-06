@@ -1,0 +1,253 @@
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                     AUTOMATIONWHATSAPP - ARQUITETURA                         ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           FLUXO DE MENSAGENS                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+                              WhatsApp Cloud API
+                                    │
+                                    │ HTTPS POST
+                                    ▼
+                            ┌───────────────┐
+                            │  Load Balancer│
+                            │     (ALB)     │
+                            └───────┬───────┘
+                                    │
+        ┌───────────────────────────┼───────────────────────────┐
+        │                           │                           │
+    ┌───▼────┐              ┌───────▼────────┐             ┌───▼────┐
+    │ API #1 │              │    API #2      │             │ API #3 │
+    │FastAPI │              │   (FastAPI)    │             │FastAPI │
+    └───┬────┘              └───────┬────────┘             └───┬────┘
+        │                           │                         │
+        │   1. Validar assinatura   │   2. Verificar idem.    │
+        │   3. Enfileirar task      │                         │
+        │                           │                         │
+        └───────────────┬───────────┴──────────────┬──────────┘
+                        │                          │
+                    ┌───▼──────────────────────────▼────┐
+                    │      Celery + Redis Queue         │
+                    │  (Fila de processamento)          │
+                    └───┬──────────────────────────┬────┘
+                        │                          │
+        ┌───────────────▼─────────┐  ┌────────────▼──────────────┐
+        │   Celery Worker #1      │  │   Celery Worker #2        │
+        │ ┌─────────────────────┐ │  │ ┌──────────────────────┐ │
+        │ │ Máquina de Estados  │ │  │ │   LLM Agent (GPT-4)  │ │
+        │ │ (Redis State Store) │ │  │ │   + RAG (Vectors)    │ │
+        │ └──────────┬──────────┘ │  │ └──────────┬───────────┘ │
+        │            │            │  │            │              │
+        │ ┌──────────▼─────────┐  │  │ ┌──────────▼───────────┐ │
+        │ │ Validar entrada    │  │  │ │ Busca semântica      │ │
+        │ │ Fluxo determinístico
+        │ │ Chamar APIs        │  │  │ │ Function calling     │ │
+        │ └────────────────────┘  │  │ └──────────┬───────────┘ │
+        └────────────┬────────────┘  └────────────┼──────────────┘
+                     │                            │
+                     └────────────┬───────────────┘
+                                  │
+                        ┌─────────▼────────┐
+                        │  Enviar resposta │
+                        │ (WhatsApp API)   │
+                        └──────────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        COMPONENTES DE DADOS                                 │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+   Redis (Cache + State)              PostgreSQL (DB)         Vector Store
+   ┌─────────────────┐                ┌──────────────┐        ┌──────────┐
+   │ state:{user_id} │                │ conversations│        │ FAQs     │
+   │ window:{user_id}│                │ messages     │        │ Manuais  │
+   │ msg_id:dedup    │                │ users        │        │ Políticas│
+   │ token_usage     │                │ audit_log    │        │ Guides   │
+   │ task_queue      │                │ llm_usage    │        └──────────┘
+   └─────────────────┘                └──────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                      MÁQUINA DE ESTADOS (Exemplo)                           │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+                              [START]
+                                 │
+                                 ▼
+                         ┌──────────────────┐
+                         │  SHOW_MAIN_MENU  │
+                         │  Clique em botão │
+                         └────────┬─────────┘
+                                  │
+                ┌─────────────────┼─────────────────┐
+                │                 │                 │
+        ┌───────▼──┐      ┌────────▼────┐   ┌──────▼─────┐
+        │BTN_2VIA  │      │BTN_RASTREAR │   │BTN_SUPORTE │
+        └───────┬──┘      └────────┬────┘   └──────┬─────┘
+                │                 │               │
+        ┌───────▼──┐      ┌────────▼────┐   ┌──────▼─────┐
+        │AWAITING  │      │AWAITING     │   │TEXT_FREE   │
+        │_CPF      │      │_PEDIDO_ID   │   │            │
+        └───────┬──┘      └────────┬────┘   └──────┬─────┘
+                │                 │               │
+        ┌───────▼──────────────────▼────────────────▼──────┐
+        │          Validar Entrada                         │
+        │  (Padrão, formato, tamanho)                      │
+        └───────┬──────────────────┬───────────────────────┘
+                │                  │
+        ┌───────▼──┐      ┌────────▼────┐
+        │CONSULTA  │      │LLM_RESPONSE │
+        │_API      │      │             │
+        └───────┬──┘      └────────┬────┘
+                │                 │
+        ┌───────▼──┐      ┌────────▼────┐
+        │SHOW_DATA │      │ESCALATE     │
+        │          │      │(Humano)     │
+        └───────┬──┘      └────────┬────┘
+                │                 │
+                └────────┬────────┘
+                         │
+                         ▼
+                      [END]
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                     CAMADAS DE PROCESSAMENTO                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Entrada (Webhook)
+       │
+       ▼
+┌──────────────────────────────────────┐
+│ CAMADA 1: Validação                 │
+│ ├─ Verificar assinatura HMAC        │
+│ ├─ Desduplicar (message_id)         │
+│ └─ Renovar janela de 24h            │
+└──────────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────┐
+│ CAMADA 2: Roteamento                │
+│ ├─ Buscar estado do usuário (Redis) │
+│ ├─ Classificar tipo de mensagem     │
+│ └─ Rotear para handler apropriado   │
+└──────────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────┐
+│ CAMADA 3: Processamento             │
+│ ├─ Máquina de Estados (determinístico)
+│ │  ou                                │
+│ └─ LLM + RAG (generativo)           │
+└──────────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────┐
+│ CAMADA 4: Validação de Resposta     │
+│ ├─ Content policy (segurança)       │
+│ ├─ Limite de tokens                 │
+│ └─ Dados sensíveis mascarados       │
+└──────────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────┐
+│ CAMADA 5: Envio                     │
+│ ├─ Chamar WhatsApp API              │
+│ ├─ Registrar tentativa             │
+│ └─ Retry com backoff exponencial    │
+└──────────────────────────────────────┘
+       │
+       ▼
+Saída (WhatsApp)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                     OBSERVABILIDADE (Stack)                                │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Aplicação
+    │
+    ├─► Logs (Structlog)        ──► CloudWatch Logs (90 dias)
+    │                           ──► S3 Glacier (7 anos)
+    │
+    ├─► Métricas (Prometheus)   ──► Prometheus (scrape 15s)
+    │                           ──► Grafana (Dashboards)
+    │
+    └─► Traces (OpenTelemetry)  ──► Jaeger (UI 16686)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        ESCALAS & LIMITES                                   │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Component          Min    Max    Unit           Notes
+─────────────────────────────────────────────────────────────────────────────
+API Instances      2      10     instances      Auto-scaling (CPU 70%)
+Celery Workers     2      20     workers        Queue-based scaling
+Redis Connections  -      1000   conn/sec       Connection pooling
+PostgreSQL         10     100    connections    Pooling + replicas
+Messages/sec       0      1000   msgs/sec       At scale
+LLM Tokens/sec     0      5000   tokens/sec     ~$0.03/1K tokens
+Latency P95        -      5000   ms             < 2s optimal
+Uptime             -      99.9   %              Multi-AZ + failover
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                      SEGURANÇA & CONFORMIDADE                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Layer                  Implementation
+─────────────────────────────────────────────────────────────────────────────
+1. Transporte          HTTPS + TLS 1.3 + certificado válido
+2. Autenticação        HMAC-SHA256 (Meta) + OTP (clientes sensíveis)
+3. Autorização         Validação de dados + múltiplos fatores
+4. Encriptação         AES-256 para dados sensíveis em repouso
+5. Auditoria           Logs imutáveis (append-only) por 1 ano
+6. Conformidade        GDPR compliant + LGPD ready
+7. Secrets             AWS Secrets Manager + rotação automática
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        DISASTER RECOVERY                                   │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Scenario               Action                    RTO      RPO
+─────────────────────────────────────────────────────────────────────────────
+API crash             Auto-restart (K8s)        < 1 min  0 min
+Database failure      Failover Multi-AZ         < 2 min  5 min
+Redis outage          Cluster failover          < 2 min  0 min
+Region failure        Cross-region repl + DNS   < 15 min 5 min
+Data corruption       Restore from snapshot     < 30 min 24h
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        PRÓXIMAS FASES                                       │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+FASE 2 (Semana 2-3): Webhooks & Validação
+  ✓ Endpoints base
+  ✓ Validação HMAC
+  ✓ Parsing de eventos
+  ✓ Idempotência
+
+FASE 3 (Semana 3-4): Máquina de Estados
+  ✓ Redis state manager
+  ✓ Fluxos determinísticos
+  ✓ Botões/listas interativas
+  ✓ Consultas a APIs internas
+
+FASE 4 (Semana 4-5): LLM & RAG
+  ✓ Integração OpenAI
+  ✓ Vector store
+  ✓ Function calling
+  ✓ Prompt engineering
+
+FASE 5-9: (Veja PLANO_DESENVOLVIMENTO.md)
+
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                          COMEÇAR AGORA                                      ║
+║                      make docker-up                                         ║
+║                      curl http://localhost:8000/health                       ║
+╚══════════════════════════════════════════════════════════════════════════════╝
